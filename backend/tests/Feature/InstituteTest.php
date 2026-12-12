@@ -7,6 +7,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class InstituteTest extends TestCase
@@ -22,6 +23,13 @@ class InstituteTest extends TestCase
     private function signIn(string $username): void
     {
         $this->postJson('/api/login',['username'=>$username,'password'=>'ChefShop@2026'])->assertOk();
+    }
+
+    private function checkout(): array
+    {
+        return ['items'=>[['productKey'=>'alfredo','option'=>'Regular · 1 serving','qty'=>2,'price'=>1]],
+            'contact'=>['name'=>'Guest Tester','email'=>'guest@example.test','phone'=>'01012345678','address'=>''],
+            'fulfillment'=>'pickup','slot'=>'Today · 12:30–13:00','payment'=>'Pay on pickup','requestId'=>(string) Str::uuid()];
     }
 
     public function test_profile_full_lifecycle_and_login(): void
@@ -64,5 +72,32 @@ class InstituteTest extends TestCase
         $this->patchJson('/api/users/student-1/access',['role'=>'student','active'=>false])->assertOk();
         $this->postJson('/api/logout')->assertOk();
         $this->postJson('/api/login',['username'=>'alex','password'=>'ChefShop@2026'])->assertUnauthorized();
+    }
+
+    public function test_guest_checkout_reprices_the_cart_and_guards_the_receipt(): void
+    {
+        $this->getJson('/api/bootstrap')->assertOk();
+        $data = $this->checkout();
+        $order = $this->postJson('/api/orders',$data)->assertCreated()->assertJsonPath('total',320)->assertJsonPath('items.0.price',160)
+            ->assertJsonPath('userId',null);
+        $this->postJson('/api/orders',$data)->assertOk()->assertJsonPath('id',$order->json('id'));
+        $this->getJson('/api/orders/'.$order->json('id'))->assertOk();
+        $this->assertDatabaseCount('orders',1);
+        $this->assertStringNotContainsString('Guest Tester',DB::table('orders')->value('contact'));
+        $this->postJson('/api/logout')->assertOk();
+        $this->getJson('/api/orders/'.$order->json('id'))->assertNotFound();
+        $this->getJson('/api/bootstrap')->assertJsonPath('data.orders',[]);
+    }
+
+    public function test_checkout_validates_variant_limits_delivery_address_and_slot(): void
+    {
+        $this->signIn('alex');
+        $data = $this->checkout();
+        $this->postJson('/api/orders',[...$data,'items'=>[['productKey'=>'alfredo','option'=>'missing','qty'=>1]]])->assertUnprocessable();
+        $this->postJson('/api/orders',[...$data,'items'=>[$data['items'][0],$data['items'][0]]])->assertUnprocessable();
+        $this->postJson('/api/orders',[...$data,'fulfillment'=>'delivery'])->assertUnprocessable();
+        $data['contact']['address'] = '2 Campus Road';
+        $data['slot'] = 'Today · 14:00–16:00';
+        $this->postJson('/api/orders',[...$data,'fulfillment'=>'delivery','payment'=>'Pay on delivery'])->assertCreated()->assertJsonPath('total',350);
     }
 }
