@@ -74,6 +74,22 @@ class InstituteTest extends TestCase
         $this->postJson('/api/login',['username'=>'alex','password'=>'ChefShop@2026'])->assertUnauthorized();
     }
 
+    public function test_student_can_pay_only_their_own_invoice_and_retry_once(): void
+    {
+        $this->signIn('alex');
+        $this->getJson('/api/bootstrap')->assertJsonCount(2,'data.invoices')->assertJsonPath('data.transactions',[])
+            ->assertJsonCount(1,'data.users');
+        $this->postJson('/api/transactions',[])->assertForbidden();
+        $this->patchJson('/api/users/student-2/access',['role'=>'admin','active'=>true])->assertForbidden();
+        $data = ['amount'=>100,'method'=>'Demo card •••• 4242','requestId'=>(string) Str::uuid()];
+        $this->postJson('/api/invoices/INV-2026-003/payments',$data)->assertNotFound();
+        $this->postJson('/api/invoices/INV-2026-001/payments',[...$data,'method'=>'Campus cash · Demo'])->assertUnprocessable();
+        $paid = $this->postJson('/api/invoices/INV-2026-001/payments',$data)->assertCreated()->assertJsonPath('amount',100);
+        $this->postJson('/api/invoices/INV-2026-001/payments',$data)->assertOk()->assertJsonPath('receiptId',$paid->json('receiptId'));
+        $this->postJson('/api/invoices/INV-2026-001/payments',[...$data,'requestId'=>(string) Str::uuid(),'amount'=>2300.01])->assertUnprocessable();
+        $this->assertSame(1,DB::table('payments')->where('invoice_id','INV-2026-001')->count());
+    }
+
     public function test_guest_checkout_reprices_the_cart_and_guards_the_receipt(): void
     {
         $this->getJson('/api/bootstrap')->assertOk();
@@ -99,5 +115,47 @@ class InstituteTest extends TestCase
         $data['contact']['address'] = '2 Campus Road';
         $data['slot'] = 'Today · 14:00–16:00';
         $this->postJson('/api/orders',[...$data,'fulfillment'=>'delivery','payment'=>'Pay on delivery'])->assertCreated()->assertJsonPath('total',350);
+    }
+
+    public function test_chef_sees_only_own_pay_and_event_allowances(): void
+    {
+        $this->signIn('nadia');
+        $this->getJson('/api/payroll?month=2026-11')->assertOk()->assertJsonCount(1)->assertJsonPath('0.net',16000);
+        $this->getJson('/api/bootstrap')->assertJsonCount(1,'data.staff')->assertJsonCount(1,'data.events.0.allowances')
+            ->assertJsonPath('data.reports',[])->assertJsonMissingPath('data.events.0.sales');
+        $this->postJson('/api/reports',['month'=>'2026-11'])->assertForbidden();
+        $this->postJson('/api/events/event-winter/approve')->assertForbidden();
+    }
+
+    public function test_reporting_uses_approved_events_and_an_immutable_snapshot(): void
+    {
+        $this->signIn('accounts');
+        $initial = $this->postJson('/api/reports',['month'=>'2026-11'])->assertCreated()->assertJsonCount(3,'rows');
+        $this->postJson('/api/events/event-winter/approve')->assertOk();
+        $this->postJson('/api/events/event-winter/approve')->assertOk();
+        $this->postJson('/api/adjustments',['type'=>'deduction','reason'=>'Training materials','month'=>'2026-11',
+            'staffId'=>'chef-nadia','amount'=>300])->assertOk();
+        $this->postJson('/api/adjustments',['type'=>'deduction','reason'=>'Too much','month'=>'2026-11',
+            'staffId'=>'chef-nadia','amount'=>17000])->assertUnprocessable();
+        $pay = collect($this->getJson('/api/payroll?month=2026-11')->assertOk()->json())->firstWhere('staffId','chef-nadia');
+        $this->assertEquals(16700,$pay['net']);
+        $saved = $this->getJson('/api/bootstrap')->assertOk()->json('data.reports.0');
+        $this->assertEquals($initial->json('total'),$saved['total']);
+        $this->assertEquals(16000,collect($saved['rows'])->firstWhere('staffId','chef-nadia')['net']);
+        $this->getJson('/api/payroll?month=2026-02')->assertOk()->assertJsonCount(3);
+    }
+
+    public function test_accounting_can_maintain_ledger_and_create_student_invoices(): void
+    {
+        $this->signIn('accounts');
+        $data = ['date'=>'2026-11-12','department'=>'Kitchen','type'=>'expense','category'=>'ingredients','description'=>'Test basil','amount'=>45];
+        $this->postJson('/api/transactions',$data)->assertOk();
+        $id = DB::table('transactions')->where('description','Test basil')->value('id');
+        $this->patchJson('/api/transactions/'.$id,[...$data,'amount'=>55])->assertOk();
+        $this->assertDatabaseHas('transactions',['id'=>$id,'amount'=>55]);
+        $this->deleteJson('/api/transactions/'.$id)->assertOk();
+        $this->deleteJson('/api/transactions/'.$id)->assertNotFound();
+        $this->postJson('/api/invoices',['studentId'=>'student-2','module'=>'Pasta lab','amount'=>120,'due'=>'2026-12-12'])->assertOk();
+        $this->postJson('/api/performance',['productKey'=>'alfredo','units'=>2,'unitCost'=>50,'month'=>'2026-11'])->assertUnprocessable();
     }
 }
